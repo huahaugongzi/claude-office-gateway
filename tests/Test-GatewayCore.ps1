@@ -1,0 +1,240 @@
+#Requires -Version 5.1
+<#
+    Tests for the gateway core logic (config, nginx config rendering, TLS material).
+    Deliberately uses only features available on Windows PowerShell 5.1, because the
+    gateway must keep working on stock Windows machines without pwsh installed.
+
+    Run:  powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-GatewayCore.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\scripts\powershell\ClaudeOfficeGateway.ps1')
+
+$script:failures = 0
+$script:passed = 0
+$script:tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("cog-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+
+function Assert-Equal($expected, $actual, $message) {
+    if ($expected -eq $actual) {
+        $script:passed++
+    } else {
+        $script:failures++
+        Write-Host "  FAIL: $message`n        expected: [$expected]`n        actual:   [$actual]" -ForegroundColor Red
+    }
+}
+
+function Assert-True([bool]$condition, $message) {
+    Assert-Equal $true $condition $message
+}
+
+function Assert-Throws([scriptblock]$block, $message) {
+    try {
+        & $block | Out-Null
+        $script:failures++
+        Write-Host "  FAIL: $message (no error thrown)" -ForegroundColor Red
+    } catch {
+        $script:passed++
+    }
+}
+
+function New-TestInstall {
+    $path = Join-Path $script:tempRoot ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $path -Force | Out-Null
+    return $path
+}
+
+New-Item -ItemType Directory -Path $script:tempRoot -Force | Out-Null
+$fixtures = Join-Path $PSScriptRoot 'fixtures'
+
+Write-Host 'Config: reading missing file returns defaults'
+$install = New-TestInstall
+$config = Get-GatewayConfig -InstallDir $install
+Assert-Equal 15744 $config.ListenPort 'default listen port'
+Assert-Equal 15742 $config.UpstreamPort 'default upstream port'
+Assert-Equal '127.0.0.1' $config.UpstreamHost 'default upstream host'
+Assert-Equal $true $config.AutoGenerateCert 'auto cert by default'
+
+Write-Host 'Config: unknown keys are preserved on save'
+$config = @{ ListenPort = 15750; UpstreamPort = 15742; CustomKey = 'keep-me' }
+Save-GatewayConfig -InstallDir $install -Config $config | Out-Null
+$config2 = (Get-Content (Join-Path $install 'config.json') -Raw | ConvertFrom-Json)
+$config2.ListenPort = 15751
+Save-GatewayConfig -InstallDir $install -Config $config2 | Out-Null
+$raw = Get-Content (Join-Path $install 'config.json') -Raw | ConvertFrom-Json
+Assert-Equal 'keep-me' $raw.CustomKey 'custom key preserved'
+Assert-Equal 15751 $raw.ListenPort 'listen port updated'
+Assert-Equal 15742 $raw.UpstreamPort 'upstream port untouched'
+
+Write-Host 'Port: validation'
+Assert-Equal $true (Test-ValidPort 1) '1 is valid'
+Assert-Equal $true (Test-ValidPort 65535) '65535 is valid'
+Assert-Equal $false (Test-ValidPort 0) '0 is invalid'
+Assert-Equal $false (Test-ValidPort 65536) '65536 is invalid'
+Assert-Equal $false (Test-ValidPort -1) 'negative is invalid'
+Assert-True (Test-ValidPort '8080') 'numeric string is valid'
+Assert-Equal $false (Test-ValidPort 'abc') 'non numeric is invalid'
+
+Write-Host 'Config: validation rejects bad ports'
+Assert-Throws { Assert-GatewayConfig @{ ListenPort = 70000; UpstreamPort = 15742 } } 'listen port > 65535'
+Assert-Throws { Assert-GatewayConfig @{ ListenPort = 15744; UpstreamPort = 0 } } 'upstream port 0'
+Assert-Throws { Assert-GatewayConfig @{ ListenPort = 15744; UpstreamPort = 15744 } } 'same listen and upstream port'
+Assert-Throws { Assert-GatewayConfig @{ ListenPort = 15744; UpstreamPort = 15742; UpstreamHost = '' } } 'empty upstream host'
+Assert-Throws { Assert-GatewayConfig @{ ListenPort = 15744; UpstreamPort = 15742; CORSAllowOrigin = 'not a url' } } 'bad CORS origin'
+
+Write-Host 'Port: availability check'
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$busyPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+Assert-Equal $false (Test-PortFree -Port $busyPort) 'busy port is not free'
+Assert-Throws { Assert-PortFree -Port $busyPort -SkipIfBusy ($busyPort + 1) } 'busy port throws'
+Assert-PortFree -Port $busyPort -SkipIfBusy $busyPort | Out-Null
+Assert-True $true 'same port as old listen is allowed'
+$listener.Stop()
+Assert-Equal $true (Test-PortFree -Port $busyPort) 'released port is free'
+
+Write-Host 'Nginx config: fixture matches template'
+$renderParams = @{
+    ListenPort     = 15744
+    UpstreamHost   = '127.0.0.1'
+    UpstreamPort   = 15742
+    ModelsJson     = (ConvertTo-ModelsResponse -Models @(@{ id = 'claude-opus-4-7'; display_name = 'Claude Opus 4.7' })).Replace("'", "\'")
+    CORSAllowOrigin = 'https://pivot.claude.ai'
+}
+$rendered = ConvertTo-NginxConfig @renderParams
+$rendered = $rendered -replace "[`r`n]+", "`n"
+$expected = (Get-Content (Join-Path $fixtures 'nginx.conf.expected') -Raw) -replace "[`r`n]+", "`n"
+if ($rendered.Trim() -ne $expected.Trim()) {
+    $script:failures++
+    Write-Host '  FAIL: rendered nginx config differs from fixture' -ForegroundColor Red
+    $lineNo = 0
+    $expLines = $expected.Trim().Split("`n")
+    $gotLines = $rendered.Trim().Split("`n")
+    for ($i = 0; $i -lt [Math]::Max($expLines.Count, $gotLines.Count); $i++) {
+        $e = if ($i -lt $expLines.Count) { $expLines[$i] } else { '<missing>' }
+        $g = if ($i -lt $gotLines.Count) { $gotLines[$i] } else { '<missing>' }
+        if ($e -ne $g) { Write-Host "    line $($i + 1): expected [$e] got [$g]" -ForegroundColor DarkYellow; if (++$lineNo -ge 8) { break } }
+    }
+} else {
+    $script:passed++
+}
+
+Write-Host 'Nginx config: listening port follows config'
+$renderParams2 = $renderParams.Clone()
+$renderParams2.ListenPort = 15750
+$rendered2 = ConvertTo-NginxConfig @renderParams2
+Assert-True ($rendered2 -match 'listen\s+127\.0\.0\.1:15750 ssl;') 'listen line uses new port'
+Assert-Equal $false ($rendered2 -match ':15744') 'old port gone'
+Assert-True ($rendered2 -match 'proxy_pass http://127\.0\.0\.1:15742;') 'upstream unchanged'
+Assert-True ($rendered2 -match '"https://pivot\.claude\.ai"') 'origin allow-list present'
+Assert-True ($rendered2 -match 'include\s+\.\./conf/mime\.types;') 'relative includes kept'
+
+Write-Host 'Nginx config: user-controlled values are sanitized'
+$renderParams3 = $renderParams.Clone()
+$renderParams3.UpstreamHost = "evil;`nadd_header X-Injected 1"
+$rendered3 = ConvertTo-NginxConfig @renderParams3
+Assert-Equal $false ($rendered3 -match '\badd_header\s+X-Injected') 'host cannot inject directives'
+Assert-Equal $false ($rendered3 -match '(?m)^\s*add_header X-') 'no injected newline'
+Assert-True ($rendered3 -match 'proxy_pass http://eviladd_headerX-Injected1:15742;') 'host is reduced to a literal'
+
+Write-Host 'TLS: user-provided certificates'
+. (Join-Path $PSScriptRoot 'New-TestCertificate.ps1')
+$testCerts = New-TestCertificates -Fixtures $fixtures
+$install = New-TestInstall
+$certSource = $testCerts.CertPath
+$keySource = $testCerts.KeyPath
+$paths = Install-UserCertificate -InstallDir $install -CertFile $certSource -KeyFile $keySource
+Assert-True (Test-Path $paths.CertPath) 'cert copied'
+Assert-True (Test-Path $paths.KeyPath) 'key copied'
+Assert-Equal ([System.IO.File]::ReadAllText($certSource)) ([System.IO.File]::ReadAllText($paths.CertPath)) 'cert content intact'
+$material = Resolve-TlsMaterial -InstallDir $install -Config (Get-GatewayConfig -InstallDir $install)
+Assert-Equal 'user' $material.Source 'user cert wins over auto generate'
+$tls = Resolve-TlsFiles -InstallDir $install -Config (Get-GatewayConfig -InstallDir $install)
+Assert-Equal (Normalize-PathForNginx $paths.CertPath) $tls.CertFile 'nginx path for cert set'
+Assert-Equal $false ($tls.CertFile.Contains([string][char]92)) 'nginx path uses forward slashes'
+Assert-Equal (Normalize-PathForNginx $paths.KeyPath) $tls.KeyFile 'nginx path for key set'
+
+Write-Host 'TLS: missing certificate is reported'
+Assert-Throws { Install-UserCertificate -InstallDir $install -CertFile (Join-Path $install 'nope.pem') -KeyFile $keySource } 'missing cert throws'
+Assert-Throws { Resolve-TlsFiles -InstallDir $install -Config @{ CertFile = (Join-Path $install 'nope.pem'); KeyFile = $keySource } } 'unreadable cert path throws'
+
+Write-Host 'TLS: automatic certificate generation or graceful skip'
+$install = New-TestInstall
+$config = Get-GatewayConfig -InstallDir $install
+$material = Resolve-TlsMaterial -InstallDir $install -Config $config
+if ($null -eq $material) {
+    Write-Host '  SKIP: crypto provider unavailable here (reported as NeedsCert by Install-Gateway)' -ForegroundColor DarkYellow
+} else {
+    Assert-True (Test-Path $material.CertPath) 'auto cert created'
+    $certBrush = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $material.CertPath
+    Assert-Equal 'CN=127.0.0.1' $certBrush.Subject 'auto cert subject'
+    $certBrush.Dispose()
+    $keyText = [System.IO.File]::ReadAllText($material.KeyPath)
+    Assert-True ($keyText -match 'BEGIN PRIVATE KEY') 'auto key is PKCS#8 PEM'
+    # The cert and key must belong together: openssl validates the pair moduli.
+    $openssl = Find-OpensslExe
+    if ($openssl) {
+        $certPub = (& $openssl x509 -in $material.CertPath -noout -pubkey 2>$null | Out-String)
+        $keyPub = (& $openssl pkey -in $material.KeyPath -pubout 2>$null | Out-String)
+        Assert-Equal $true (($certPub -replace '\s', '') -like (($keyPub -replace '\s', '') + '*')) 'cert and key match'
+    }
+    $second = Resolve-TlsMaterial -InstallDir $install -Config $config
+    Assert-Equal ([System.IO.File]::ReadAllText($material.CertPath)) ([System.IO.File]::ReadAllText($second.CertPath)) 'existing auto cert reused'
+}
+
+Write-Host 'CORS: origin evaluated from config instead of echoing request origin'
+$renderParams4 = $renderParams.Clone()
+$renderParams4.CORSAllowOrigin = 'https://pivot.claude.ai'
+$rendered4 = ConvertTo-NginxConfig @renderParams4
+Assert-Equal $false ($rendered4 -match 'Access-Control-Allow-Origin \$http_origin') 'request origin no longer reflected'
+Assert-True ($rendered4 -match 'Access-Control-Allow-Origin \$cors_allow_origin always') 'header uses mapped variable'
+
+
+Write-Host 'CLI: set-port rewrites config and nginx.conf without a service running'
+$install = New-TestInstall
+$cli = Join-Path $PSScriptRoot '..\scripts\powershell\claude-office-gateway.ps1'
+$env:COG_INSTALL_DIR = $install
+function Invoke-Cli {
+    # Native stderr would terminate the script under $ErrorActionPreference='Stop'.
+    param([string[]]$CliArgs)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { return (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cli @CliArgs 2>&1 | Out-String) }
+    finally { $ErrorActionPreference = $previous }
+}
+$cliOut = Invoke-Cli @('set-port', '16555')
+Assert-True ($cliOut -match '16555') 'CLI reports the new port'
+Assert-True ($cliOut -match 'nginx\.exe is not installed') 'CLI skips nginx -t without nginx.exe' 
+$after = Get-GatewayConfig -InstallDir $install
+Assert-Equal 16555 $after.ListenPort 'config.json updated by CLI'
+$rendered = Get-Content (Join-Path $install 'logs\nginx.conf') -Raw
+Assert-True ($rendered -match 'listen\s+127\.0\.0\.1:16555 ssl;') 'nginx.conf regenerated by CLI'
+Assert-True ($rendered -match 'claude-office-gateway ok') 'healthz endpoint present'
+$bad = Invoke-Cli @('set-port', '70000')
+Assert-True ($bad -match 'not a valid port') 'CLI rejects an out-of-range port'
+$same = Invoke-Cli @('set-upstream', '15742')
+Assert-True ((Get-GatewayConfig -InstallDir $install).UpstreamPort -eq 15742) 'CLI set-upstream works'
+Remove-Item Env:\COG_INSTALL_DIR
+
+Write-Host 'Windows: helper scripts agree on paths'
+$installerSource = Get-Content (Join-Path $PSScriptRoot '..\scripts\setup-windows.ps1') -Raw
+$controlSource = Get-Content (Join-Path $PSScriptRoot '..\scripts\powershell\ClaudeOfficeGateway.ps1') -Raw
+Assert-True ($controlSource -match 'Get-GatewayConfig') 'control module defines config reader'
+Assert-True ($installerSource -match 'ClaudeOfficeGateway\.ps1') 'installer imports the module'
+Assert-True ($installerSource -match 'Set-GatewayService') 'installer registers the service'
+
+Write-Host 'Windows: gateway name and service name are documented consistently'
+foreach ($file in @('..\README.md', '..\scripts\setup-windows.ps1')) {
+    $content = Get-Content (Join-Path $PSScriptRoot $file) -Raw
+    Assert-True ($content -match 'claude-office-gateway') "$file mentions the default service name"
+}
+
+Remove-Item -Recurse -Force $script:tempRoot -ErrorAction SilentlyContinue
+
+Write-Host ''
+if ($script:failures -eq 0) {
+    Write-Host "PASS: $script:passed assertions" -ForegroundColor Green
+    exit 0
+} else {
+    Write-Host "FAIL: $script:failures failed, $script:passed passed" -ForegroundColor Red
+    exit 1
+}

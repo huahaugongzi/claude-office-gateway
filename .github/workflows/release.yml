@@ -1,0 +1,84 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run core tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-GatewayCore.ps1
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build portable bundle
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build\windows\make-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build menu-bar app
+        run: |
+          cd macos
+          swift build -c release
+      - name: Bundle .app
+        run: |
+          VERSION="$(cat VERSION)"
+          APP="dist/Claude Office Gateway.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
+          cp macos/.build/release/ClaudeOfficeGateway "$APP/Contents/MacOS/"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>io.github.claude-office-gateway</string>
+            <key>CFBundleName</key><string>Claude Office Gateway</string>
+            <key>CFBundleExecutable</key><string>ClaudeOfficeGateway</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>LSUIElement</key><true/>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+          </dict></plist>
+          PLIST
+          # Ship the shared scripts alongside the app so the app can render nginx.conf.
+          ditto macos/install.sh macos/gen-certs.sh macos/macos-cli.ps1 macos/uninstall.sh dist/
+          ditto scripts dist/scripts
+          cd dist && zip -r "../claude-office-gateway-$VERSION-macos.zip" "Claude Office Gateway.app" scripts *.sh *.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: claude-office-gateway-*-macos.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/windows-x64/*.zip
+            artifacts/macos/*.zip
+          generate_release_notes: true

@@ -1,0 +1,15 @@
+{
+  "ServiceName": "claude-office-gateway",
+  "ListenPort": 15443,
+  "UpstreamScheme": "http",
+  "UpstreamHost": "127.0.0.1",
+  "UpstreamPort": 15742,
+  "Models": [
+    { "id": "claude-opus-4-7", "display_name": "Claude Opus 4.7" },
+    { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" }
+  ],
+  "CORSAllowOrigin": "https://pivot.claude.ai",
+  "CertFile": "",
+  "KeyFile": "",
+  "AutoGenerateCert": true
+}

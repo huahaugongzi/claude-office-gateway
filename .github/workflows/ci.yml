@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests (stock Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-GatewayCore.ps1
+      - name: Integration test (real nginx + fake upstream)
+        shell: powershell
+        run: |
+          # GitHub-hosted runners have nginx available through chocolatey.
+          choco install nginx --no-progress -y
+          $env:COG_NGINX = (Get-ChildItem C:\tools\nginx*\nginx.exe | Select-Object -First 1).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-GatewayIntegration.ps1
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build menu-bar app
+        run: cd macos && swift build -c release
