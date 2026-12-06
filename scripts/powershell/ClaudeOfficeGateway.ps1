@@ -24,6 +24,7 @@ $script:DefaultConfig = [ordered]@{
         [ordered]@{ id = 'claude-sonnet-4-6'; display_name = 'Claude Sonnet 4.6' }
     )
     CORSAllowOrigin = 'https://pivot.claude.ai'
+    UpstreamToken   = ''
     CertFile        = ''
     KeyFile         = ''
     AutoGenerateCert = $true
@@ -178,6 +179,7 @@ function ConvertTo-NginxConfig {
         [string]$UpstreamScheme = 'http',
         [string]$CertFile,
         [string]$KeyFile,
+        [string]$AuthToken = '',
         [string]$StainlessHeaders = $script:DefaultStainlessHeaders
     )
 
@@ -191,6 +193,12 @@ function ConvertTo-NginxConfig {
     $origin = ConvertTo-SafeNginxValue $CORSAllowOrigin
     $scheme = if ($UpstreamScheme -eq 'https') { 'https' } else { 'http' }
     $upstreamHostHeader = if ($UpstreamPort -in @(80, 443)) { $upstreamHost } else { "${upstreamHost}:$UpstreamPort" }
+
+    # Token from Claude Code's settings, used only when the caller sends none.
+    $authFallback = 'Bearer $http_x_api_key'
+    if ($AuthToken -and $AuthToken -match '^[A-Za-z0-9._~+/=-]+$') {
+        $authFallback = "Bearer $AuthToken"
+    }
 
     $certInclude = ''
     if ($CertFile) {
@@ -241,7 +249,7 @@ http {
     # The Office add-in sends x-api-key; most proxies expect a bearer token.
     map $http_authorization $forward_authorization_map {
         default $http_authorization;
-        ""      "Bearer $http_x_api_key";
+        ""      "__AUTH_FALLBACK__";
     }
 
     map $http_origin $cors_allow_origin {
@@ -338,6 +346,7 @@ __CERT_INCLUDE__
 
     $rendered = $template.
         Replace('__STAINLESS_HEADERS__', $StainlessHeaders).
+        Replace('__AUTH_FALLBACK__', $authFallback).
         Replace('__CORS_ORIGIN__', $origin).
         Replace('__LISTEN_PORT__', [string]$ListenPort).
         Replace('__CERT_INCLUDE__', $certInclude.TrimEnd()).
@@ -377,7 +386,8 @@ function Write-GatewayNginxConfig {
         -ModelsJson $modelsJson `
         -CORSAllowOrigin $Config.CORSAllowOrigin `
         -CertFile $tls.CertFile `
-        -KeyFile $tls.KeyFile
+        -KeyFile $tls.KeyFile `
+        -AuthToken ([string]$(if ($Config.PSObject.Properties['UpstreamToken']) { $Config.UpstreamToken } else { '' }))
 
     $logsDir = Join-Path $InstallDir 'logs'
     if (-not (Test-Path $logsDir)) { New-Item -ItemType Directory -Path $logsDir -Force | Out-Null }
@@ -920,4 +930,79 @@ function Get-LegacyPorts {
     if ($upstreamMatch.Success) { $hostName = $upstreamMatch.Groups[1].Value }
 
     return [ordered]@{ ListenPort = $listen; UpstreamPort = $upstream; UpstreamHost = $hostName; UpstreamScheme = $scheme }
+}
+
+function Get-ClaudeCodeSettings {
+    <#
+        Reads the endpoint Claude Code itself uses, so the gateway applies the same
+        configuration instead of keeping a second copy of it:
+
+            %USERPROFILE%\.claude\settings.json
+              env.ANTHROPIC_BASE_URL   -> upstream scheme/host/port
+              env.ANTHROPIC_AUTH_TOKEN -> used when the client sends no Authorization
+              env.ANTHROPIC_MODEL      -> fallback model for /v1/models
+
+        Returns $null when the file does not exist. Individual values may be $null.
+    #>
+    param([string]$SettingsPath = (Join-Path $HOME '.claude\settings.json'))
+
+    if (-not (Test-Path $SettingsPath)) { return $null }
+    try {
+        $document = Get-Content $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        Write-Verbose "Could not read $SettingsPath : $($_.Exception.Message)"
+        return $null
+    }
+
+    $bag = @{}
+    if ($null -ne $document -and $document.PSObject.Properties['env']) {
+        foreach ($property in $document.env.PSObject.Properties) { $bag[$property.Name] = [string]$property.Value }
+    }
+
+    $result = [ordered]@{
+        SettingsPath   = $SettingsPath
+        BaseUrl        = $null
+        UpstreamScheme = $null
+        UpstreamHost   = $null
+        UpstreamPort   = $null
+        Token          = $null
+        Model          = $null
+        Models         = @()
+    }
+
+    $baseUrl = $bag['ANTHROPIC_BASE_URL']
+    $uri = $null
+    if ($baseUrl -and [System.Uri]::TryCreate($baseUrl, [System.UriKind]::Absolute, [ref]$uri)) {
+        $result.BaseUrl = $baseUrl
+        $result.UpstreamScheme = $uri.Scheme
+        $result.UpstreamHost = $uri.Host
+        $result.UpstreamPort = if ($uri.IsDefaultPort) { if ($uri.Scheme -eq 'https') { 443 } else { 80 } } else { $uri.Port }
+    }
+
+    foreach ($key in @('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY')) {
+        if ($bag[$key]) { $result.Token = $bag[$key]; break }
+    }
+    # The model Claude Code actually runs, then the per-tier overrides.
+    $topLevelModel = $null
+    if ($null -ne $document -and $document.PSObject.Properties['model']) { $topLevelModel = [string]$document.model }
+    foreach ($candidate in @($topLevelModel, $bag['ANTHROPIC_MODEL'], $bag['ANTHROPIC_DEFAULT_OPUS_MODEL'], $bag['ANTHROPIC_DEFAULT_SONNET_MODEL'], $bag['ANTHROPIC_DEFAULT_HAIKU_MODEL'], $bag['ANTHROPIC_SMALL_FAST_MODEL'])) {
+        if ($candidate) { $result.Model = $candidate; break }
+    }
+
+    # modelPicker.options is the list Claude Code offers; reuse it verbatim so the
+    # Office picker shows the same ids and labels.
+    if ($null -ne $document -and $document.PSObject.Properties['modelPicker']) {
+        $picker = $document.modelPicker
+        if ($null -ne $picker -and $picker.PSObject.Properties['options']) {
+            foreach ($option in @($picker.options)) {
+                if ($null -eq $option -or -not $option.PSObject.Properties['model']) { continue }
+                $id = [string]$option.model
+                if (-not $id) { continue }
+                $label = if ($option.PSObject.Properties['label'] -and $option.label) { [string]$option.label } else { $id }
+                $result.Models += @([ordered]@{ id = $id; display_name = $label })
+            }
+        }
+    }
+
+    return $result
 }

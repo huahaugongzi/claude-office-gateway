@@ -90,6 +90,7 @@ Other commands:
 | `set-port <port>` | change HTTPS listening port |
 | `set-upstream <port>` | change upstream (cc-switch) port |
 | `set-upstream-host <host>` | change upstream host |
+| `sync-claude-code` | apply `~/.claude/settings.json` (base URL, token, model list) |
 | `set-cert <cert.pem> <key.pem>` | use your own certificate |
 | `regenerate-cert` | recreate the self-signed certificate |
 | `start` / `stop` / `restart` | control the Windows service |
@@ -118,6 +119,21 @@ Other commands:
 ```
 
 Editing it by hand is fine — run `claude-office-gateway restart` to apply.
+
+## Following Claude Code's configuration
+
+The gateway does not keep its own copy of the endpoint settings. `sync-claude-code`
+reads the file Claude Code itself uses and applies it:
+
+| Claude Code setting | Gateway effect |
+| --- | --- |
+| `env.ANTHROPIC_BASE_URL` | upstream scheme, host and port |
+| `env.ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) | sent as `Authorization: Bearer …` **only when the caller sends no credential** |
+| `env.ANTHROPIC_MODEL` / per-tier models / top-level `model` | fallback model |
+| `modelPicker.options` | the fallback `/v1/models` list (ids and labels) |
+
+So whatever you point Claude Code at — cc-switch, magpie, a company gateway —
+the Office add-in follows it after `claude-office-gateway sync-claude-code`.
 
 ## Quick start (macOS)
 

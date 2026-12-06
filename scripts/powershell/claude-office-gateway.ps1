@@ -88,6 +88,30 @@ switch ($Command.ToLowerInvariant()) {
         if (-not $Value1) { throw 'Usage: claude-office-gateway set-upstream-host <host>' }
         Apply-ConfigChange @{ UpstreamHost = $Value1 } | Out-Null
     }
+    { $_ -in @('sync-claude-code', 'sync') } {
+        # Apply the configuration Claude Code itself uses, instead of keeping a
+        # second copy of the upstream/token/model in this gateway.
+        $magpie = Get-ClaudeCodeSettings
+        if ($null -eq $magpie) {
+            throw 'Claude Code settings were not found (~/.claude/settings.json). Use set-upstream / set-port to configure the gateway by hand.'
+        }
+        if (-not $magpie.UpstreamPort) {
+            throw "No ANTHROPIC_BASE_URL in $($magpie.SettingsPath). Set it in Claude Code first."
+        }
+        $change = @{ UpstreamHost = $magpie.UpstreamHost; UpstreamPort = [int]$magpie.UpstreamPort }
+        if ($magpie.UpstreamScheme) { $change.UpstreamScheme = $magpie.UpstreamScheme }
+        if ($magpie.Token) { $change.UpstreamToken = $magpie.Token }
+        if (@($magpie.Models).Count -gt 0) {
+            $change.Models = @($magpie.Models)
+        } elseif ($magpie.Model) {
+            $change.Models = @([ordered]@{ id = $magpie.Model; display_name = $magpie.Model })
+        }
+        Apply-ConfigChange $change | Out-Null
+        Write-Host "Upstream now follows Claude Code: $($magpie.BaseUrl)" -ForegroundColor Green
+        if ($magpie.Token) { Write-Host 'Token taken from Claude Code (used only when the caller sends none).' -ForegroundColor Green }
+        if (@($magpie.Models).Count -gt 0) { Write-Host "Model list follows Claude Code's picker: $(@($magpie.Models).Count) entries" -ForegroundColor Green }
+        elseif ($magpie.Model) { Write-Host "Fallback model follows Claude Code: $($magpie.Model)" -ForegroundColor Green }
+    }
     'set-cert' {
         if (-not $Value1 -or -not $Value2) { throw 'Usage: claude-office-gateway set-cert <cert.pem> <key.pem>' }
         Install-UserCertificate -InstallDir $installDir -CertFile $Value1 -KeyFile $Value2 | Out-Null
@@ -147,6 +171,7 @@ Usage: claude-office-gateway <command>
   set-port <port>             change the HTTPS listening port (Office URL)
   set-upstream <port>         change the cc-switch upstream port
   set-upstream-host <host>    change the upstream host
+  sync-claude-code            apply ~/.claude/settings.json (URL, token, model)
   set-cert <cert> <key>       use your own PEM certificate (e.g. from mkcert)
   regenerate-cert             recreate the self-signed certificate
   start | stop | restart      control the Windows service

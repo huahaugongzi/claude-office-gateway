@@ -225,6 +225,82 @@ Assert-Equal $false ($argsFor -match '\\') 'no backslashes in the prefix'
 $argsWithSpace = Get-NginxServiceArguments -InstallDir 'C:\Program Files (x86)\claude-office'
 Assert-True ($argsWithSpace -match '-p "C:/Program Files \(x86\)/claude-office/"') 'spaces stay inside the quotes'
 
+Write-Host 'Claude Code: the gateway applies its settings.json'
+$ccDir = New-TestInstall
+$ccSettings = Join-Path $ccDir 'settings.json'
+@'
+{
+  "modelSettings": {},
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+    "ANTHROPIC_AUTH_TOKEN": "ccs-test-token-123",
+    "ANTHROPIC_SMALL_FAST_MODEL": "auto/glm-5.4[1m]",
+    "ANTHROPIC_MODEL": "auto/claude-opus-4-8"
+  }
+}
+'@ | Set-Content $ccSettings -Encoding UTF8
+$cc = Get-ClaudeCodeSettings -SettingsPath $ccSettings
+Assert-Equal 'http://127.0.0.1:3425' $cc.BaseUrl 'base url read from env'
+Assert-Equal 'http' $cc.UpstreamScheme 'scheme derived from base url'
+Assert-Equal '127.0.0.1' $cc.UpstreamHost 'host derived from base url'
+Assert-Equal 3425 $cc.UpstreamPort 'port derived from base url'
+Assert-Equal 'ccs-test-token-123' $cc.Token 'token read from env'
+Assert-Equal 'auto/claude-opus-4-8' $cc.Model 'model read from env'
+
+$httpsSettings = Join-Path (New-TestInstall) 'settings.json'
+'{ "env": { "ANTHROPIC_BASE_URL": "https://gateway.example.com", "ANTHROPIC_API_KEY": "sk-abc" } }' |
+    Set-Content $httpsSettings -Encoding UTF8
+$https = Get-ClaudeCodeSettings -SettingsPath $httpsSettings
+Assert-Equal 'https' $https.UpstreamScheme 'https scheme'
+Assert-Equal 443 $https.UpstreamPort 'default https port'
+Assert-Equal 'sk-abc' $https.Token 'API key used when no auth token'
+Assert-Equal $null $https.Model 'model stays empty when unset'
+
+Assert-Equal $null (Get-ClaudeCodeSettings -SettingsPath (Join-Path $ccDir 'missing.json')) 'missing settings file yields null'
+$noEnv = Join-Path (New-TestInstall) 'settings.json'
+'{ "env": {} }' | Set-Content $noEnv -Encoding UTF8
+$bare = Get-ClaudeCodeSettings -SettingsPath $noEnv
+Assert-Equal $null $bare.UpstreamPort 'no base url yields no port'
+
+Write-Host 'Claude Code token: fallback only when the caller sends no Authorization'
+$withToken = $renderParams.Clone()
+$withToken.AuthToken = 'ccs-test-token-123'
+$renderedToken = ConvertTo-NginxConfig @withToken
+Assert-True ($renderedToken -match '""\s+"Bearer ccs-test-token-123";') 'token rendered as the empty-Authorization fallback'
+Assert-True ($renderedToken -match 'default \$http_authorization;') 'client Authorization still wins'
+$withoutToken = ConvertTo-NginxConfig @renderParams
+Assert-True ($withoutToken -match '""\s+"Bearer \$http_x_api_key";') 'x-api-key used when no token is configured'
+$injected = $renderParams.Clone()
+$injected.AuthToken = "bad;`nadd_header X-Injected 1"
+$renderedInjected = ConvertTo-NginxConfig @injected
+Assert-Equal $false ($renderedInjected -match 'X-Injected') 'malformed token cannot inject directives'
+
+Write-Host 'Claude Code: model picker becomes the fallback model list'
+$pickerDir = New-TestInstall
+$pickerSettings = Join-Path $pickerDir 'settings.json'
+@'
+{
+  "model": "auto/claude-opus-4-8",
+  "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425" },
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [
+      { "label": "Claude Opus 4.8 · routing group", "model": "auto/claude-opus-4-8" },
+      { "label": "Claude Sonnet 5 · routing group", "model": "auto/claude-sonnet-5" },
+      { "model": "auto/no-label" }
+    ]
+  }
+}
+'@ | Set-Content $pickerSettings -Encoding UTF8
+$picker = Get-ClaudeCodeSettings -SettingsPath $pickerSettings
+Assert-Equal 3 @($picker.Models).Count 'every picker entry is kept'
+Assert-Equal 'auto/claude-opus-4-8' $picker.Models[0].id 'first model id'
+Assert-Equal 'Claude Opus 4.8 · routing group' $picker.Models[0].display_name 'label becomes display_name'
+Assert-Equal 'auto/no-label' $picker.Models[2].display_name 'id used when the entry has no label'
+Assert-Equal 'auto/claude-opus-4-8' $picker.Model 'top-level model is the default'
+$noPicker = Get-ClaudeCodeSettings -SettingsPath $ccSettings
+Assert-Equal 0 @($noPicker.Models).Count 'no picker means no model list'
+
 Write-Host 'Legacy port detection: commented directives are ignored'
 $trap = @'
 server {
