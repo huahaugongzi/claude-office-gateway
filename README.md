@@ -173,6 +173,17 @@ starts it.
    empty.
 5. **`X-Api-Key` becomes `Authorization: Bearer …`** when no Authorization header is
    present, matching how the Office add-in authenticates.
+6. **Browser markers are stripped upstream** — no `Origin`, `Referer`,
+   `X-Forwarded-For` or `X-Forwarded-Proto`. Local proxies such as
+   [magpie](https://magpie.run) answer 403 to any request carrying an `Origin`
+   (they assume a web page is calling them directly) or a forwarding header (they
+   assume it came from another machine). The Office WebView talks to this gateway,
+   which enforces its own `CORSAllowOrigin` allow-list, so those headers have no
+   business reaching the upstream.
+7. **`/v1/models` prefers the upstream** and falls back to the configured list on
+   404/405 — magpie's real model ids reach the Office picker (the id the picker
+   sends must be one the upstream accepts), while cc-switch, which does not
+   implement the endpoint, keeps working with the static list.
 
 ## Security notes
 

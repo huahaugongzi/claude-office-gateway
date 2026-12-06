@@ -101,7 +101,7 @@ $fakeUpstream = Join-Path $install 'upstream.ps1'
 while (`$true) {
     `$context = `$listener.GetContext()
     `$request = `$context.Request
-    `$record = @{ path = `$request.Url.AbsolutePath; method = `$request.HttpMethod; host = `$request.Headers['Host']; authorization = `$request.Headers['Authorization']; xff = `$request.Headers['X-Forwarded-For']; xfp = `$request.Headers['X-Forwarded-Proto'] }
+    `$record = @{ path = `$request.Url.AbsolutePath; method = `$request.HttpMethod; host = `$request.Headers['Host']; authorization = `$request.Headers['Authorization']; xff = `$request.Headers['X-Forwarded-For']; xfp = `$request.Headers['X-Forwarded-Proto']; origin = `$request.Headers['Origin']; referer = `$request.Headers['Referer'] }
     [System.IO.File]::WriteAllText('$bodyFile', (`$record | ConvertTo-Json -Compress))
     if (`$request.HttpMethod -eq 'OPTIONS') { `$context.Response.StatusCode = 204; `$context.Response.Close(); continue }
     `$mode = ''
@@ -191,6 +191,8 @@ try {
     Assert-Equal "127.0.0.1:$upstreamPort" $hit.host 'Host header rewritten to upstream'
     Assert-True ([string]::IsNullOrEmpty($hit.xff)) 'no X-Forwarded-For sent upstream (magpie answers 403 otherwise)'
     Assert-True ([string]::IsNullOrEmpty($hit.xfp)) 'no X-Forwarded-Proto sent upstream'
+    Assert-True ([string]::IsNullOrEmpty($hit.origin)) 'no Origin sent upstream (magpie 403s any Origin)'
+    Assert-True ([string]::IsNullOrEmpty($hit.referer)) 'no Referer sent upstream'
 
     Write-Host 'Changing the port through the config (the set-port path)'
     $oldPort = $script:port

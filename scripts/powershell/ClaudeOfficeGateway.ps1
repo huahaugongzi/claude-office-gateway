@@ -288,6 +288,8 @@ __CERT_INCLUDE__
             proxy_set_header Authorization $forward_authorization_map;
             proxy_set_header X-API-Key $http_x_api_key;
             proxy_set_header Accept-Encoding "";
+            proxy_set_header Origin "";
+            proxy_set_header Referer "";
             proxy_pass __UPSTREAM_URL__;
             proxy_intercept_errors on;
             error_page 404 405 = @static_models;
@@ -322,6 +324,12 @@ __CERT_INCLUDE__
             proxy_set_header Authorization $forward_authorization_map;
             proxy_set_header X-API-Key $http_x_api_key;
             proxy_set_header Accept-Encoding "";
+            # magpie answers 403 to any request that carries an Origin (it assumes
+            # a web page is calling it directly). The Office WebView talks to this
+            # gateway, not to the upstream, so strip the browser markers here; the
+            # gateway's own Origin allow-list is what gates browser access.
+            proxy_set_header Origin "";
+            proxy_set_header Referer "";
             proxy_pass __UPSTREAM_URL__;
         }
     }
