@@ -266,10 +266,12 @@ Write-Host 'Claude Code token: fallback only when the caller sends no Authorizat
 $withToken = $renderParams.Clone()
 $withToken.AuthToken = 'ccs-test-token-123'
 $renderedToken = ConvertTo-NginxConfig @withToken
-Assert-True ($renderedToken -match '""\s+"Bearer ccs-test-token-123";') 'token rendered as the empty-Authorization fallback'
+Assert-True ($renderedToken -match '""\s+"Bearer ccs-test-token-123";') 'token rendered as the last-resort fallback'
+Assert-True ($renderedToken -match 'default "Bearer \$http_x_api_key";') 'x-api-key is converted to a bearer token'
 Assert-True ($renderedToken -match 'default \$http_authorization;') 'client Authorization still wins'
 $withoutToken = ConvertTo-NginxConfig @renderParams
-Assert-True ($withoutToken -match '""\s+"Bearer \$http_x_api_key";') 'x-api-key used when no token is configured'
+Assert-True ($withoutToken -match '"Bearer \$http_x_api_key"') 'x-api-key still honoured without a configured token'
+Assert-Equal $false ($withoutToken -match 'ccs-test-token-123') 'no token leaks into a config that has none'
 $injected = $renderParams.Clone()
 $injected.AuthToken = "bad;`nadd_header X-Injected 1"
 $renderedInjected = ConvertTo-NginxConfig @injected

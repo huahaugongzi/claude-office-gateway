@@ -195,7 +195,7 @@ function ConvertTo-NginxConfig {
     $upstreamHostHeader = if ($UpstreamPort -in @(80, 443)) { $upstreamHost } else { "${upstreamHost}:$UpstreamPort" }
 
     # Token from Claude Code's settings, used only when the caller sends none.
-    $authFallback = 'Bearer $http_x_api_key'
+    $authFallback = ''
     if ($AuthToken -and $AuthToken -match '^[A-Za-z0-9._~+/=-]+$') {
         $authFallback = "Bearer $AuthToken"
     }
@@ -247,8 +247,21 @@ http {
     # Private Network Access: only answer for the allowed origin; localhost
     # pages (file://, app://) legitimately send no Origin at all.
     # The Office add-in sends x-api-key; most proxies expect a bearer token.
-    map $http_authorization $forward_authorization_map {
+    # Caller credentials win, in this order: Authorization, x-api-key, then the
+    # token Claude Code uses. The last step is why the Office add-in works even
+    # when its token field is empty.
+    map $http_x_api_key $cog_xapi_auth {
+        default "Bearer $http_x_api_key";
+        ""      "";
+    }
+
+    map $http_authorization $cog_caller_auth {
         default $http_authorization;
+        ""      $cog_xapi_auth;
+    }
+
+    map $cog_caller_auth $forward_authorization_map {
+        default $cog_caller_auth;
         ""      "__AUTH_FALLBACK__";
     }
 
