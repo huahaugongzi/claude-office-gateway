@@ -193,6 +193,8 @@ Write-Host 'CLI: set-port rewrites config and nginx.conf without a service runni
 $install = New-TestInstall
 $cli = Join-Path $PSScriptRoot '..\scripts\powershell\claude-office-gateway.ps1'
 $env:COG_INSTALL_DIR = $install
+# Never touch the service that is installed on a developer machine.
+@{ ServiceName = 'claude-office-gateway-test-sandbox'; ListenPort = 15744; UpstreamPort = 15742 } | ConvertTo-Json | Set-Content (Join-Path $install 'config.json') -Encoding UTF8
 function Invoke-Cli {
     # Native stderr would terminate the script under $ErrorActionPreference='Stop'.
     param([string[]]$CliArgs)
@@ -214,6 +216,45 @@ Assert-True ($bad -match 'not a valid port') 'CLI rejects an out-of-range port'
 $same = Invoke-Cli @('set-upstream', '15742')
 Assert-True ((Get-GatewayConfig -InstallDir $install).UpstreamPort -eq 15742) 'CLI set-upstream works'
 Remove-Item Env:\COG_INSTALL_DIR
+
+Write-Host 'Service arguments point nginx at the generated configuration'
+$argsFor = Get-NginxServiceArguments -InstallDir 'C:\Users\me\AppData\Local\Programs\ClaudeOfficeGateway'
+Assert-True ($argsFor -match '-c logs/nginx\.conf') 'service uses logs/nginx.conf, not conf/nginx.conf'
+Assert-True ($argsFor -match '-p "C:/Users/me/AppData/Local/Programs/ClaudeOfficeGateway/"') 'prefix is the install dir'
+Assert-Equal $false ($argsFor -match '\\') 'no backslashes in the prefix'
+$argsWithSpace = Get-NginxServiceArguments -InstallDir 'C:\Program Files (x86)\claude-office'
+Assert-True ($argsWithSpace -match '-p "C:/Program Files \(x86\)/claude-office/"') 'spaces stay inside the quotes'
+
+Write-Host 'Legacy port detection: commented directives are ignored'
+$trap = @'
+server {
+    listen 80;
+    location / {
+        #location ~ \.php$ {
+        #    proxy_pass   http://127.0.0.1;
+        #}
+        # pass the PHP scripts to FastCGI server listening on 127.0.0.1:9000
+    }
+    server {
+        listen       127.0.0.1:15744 ssl;
+        location / {
+            proxy_pass http://127.0.0.1:15742;
+        }
+    }
+}
+'@
+$ports = Get-LegacyPorts -ConfText $trap
+Assert-Equal 15744 $ports.ListenPort 'listens on the ssl port'
+Assert-Equal 15742 $ports.UpstreamPort 'upstream is not the commented 9000'
+Assert-Equal '127.0.0.1' $ports.UpstreamHost 'upstream host detected'
+Assert-Equal 'http' $ports.UpstreamScheme 'upstream scheme detected'
+$httpsPorts = Get-LegacyPorts -ConfText "listen 127.0.0.1:15443 ssl;`nproxy_pass https://10.0.0.5:8443;"
+Assert-Equal 15443 $httpsPorts.ListenPort 'custom listen port'
+Assert-Equal 8443 $httpsPorts.UpstreamPort 'https upstream port'
+Assert-Equal 'https' $httpsPorts.UpstreamScheme 'https scheme detected'
+$defaults = Get-LegacyPorts -ConfText 'http { }'
+Assert-Equal 15744 $defaults.ListenPort 'default listen port'
+Assert-Equal 15742 $defaults.UpstreamPort 'default upstream port'
 
 Write-Host 'Install dir resolution: module sits in <root>\scripts\powershell'
 $root = New-TestInstall

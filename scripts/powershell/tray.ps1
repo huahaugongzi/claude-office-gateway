@@ -129,6 +129,7 @@ function Invoke-ChangePort {
     if ($port -eq 0) { return }
 
     Set-TrayIcon (New-StatusIcon $false $true)
+    $needsElevation = $false
     try {
         if ($Kind -eq 'listen') { $current.ListenPort = $port } else { $current.UpstreamPort = $port }
         Save-GatewayConfig -InstallDir $installDir -Config $current | Out-Null
@@ -138,11 +139,24 @@ function Invoke-ChangePort {
         $script:tray.BalloonTipTitle = 'Claude Office Gateway'
         $script:tray.BalloonTipText = if ($Kind -eq 'listen') { "Listening on https://127.0.0.1:$port. Update the Office plugin URL to match." } else { "Forwarding to 127.0.0.1:$port." }
         $script:tray.ShowBalloonTip(4000)
+    } catch [System.UnauthorizedAccessException] {
+        # The service was registered by an administrator; ask for elevation once.
+        $needsElevation = $true
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Could not change the port:`n$($_.Exception.Message)", 'Claude Office Gateway')
-    } finally {
-        Update-TrayStatus
     }
+
+    if ($needsElevation) {
+        try {
+            Restart-GatewayServiceElevated -InstallDir $installDir -Wait
+            $script:tray.BalloonTipTitle = 'Claude Office Gateway'
+            $script:tray.BalloonTipText = "Configuration saved. If Windows asked for permission, the gateway is now on the new port."
+            $script:tray.ShowBalloonTip(4000)
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("The configuration was saved, but restarting the service needs administrator rights:`n$($_.Exception.Message)`n`nRight-click the tray icon and choose Restart as administrator, or run the CLI from an elevated prompt.", 'Claude Office Gateway')
+        }
+    }
+    Update-TrayStatus
 }
 
 $script:statusItem.Enabled = $false

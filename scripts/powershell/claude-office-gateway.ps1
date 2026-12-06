@@ -48,8 +48,14 @@ function Apply-ConfigChange {
     $service = Get-Service -Name $current.ServiceName -ErrorAction SilentlyContinue
     $serviceRunning = ($null -ne $service) -and ($service.Status -eq 'Running')
     if ($serviceRunning) {
-        Restart-GatewayService -Name $current.ServiceName
-        Write-Host "Gateway restarted on https://127.0.0.1:$($current.ListenPort)" -ForegroundColor Green
+        try {
+            Restart-GatewayService -Name $current.ServiceName
+            Write-Host "Gateway restarted on https://127.0.0.1:$($current.ListenPort)" -ForegroundColor Green
+        } catch [System.UnauthorizedAccessException] {
+            Write-Host 'Configuration saved. Restarting the service needs administrator rights; asking for elevation…' -ForegroundColor Yellow
+            Restart-GatewayServiceElevated -InstallDir $installDir -Wait
+            Write-Host "Gateway restart requested for https://127.0.0.1:$($current.ListenPort)" -ForegroundColor Green
+        }
     } else {
         Write-Host 'Configuration saved. The service is not running; start it with: claude-office-gateway start' -ForegroundColor Yellow
     }

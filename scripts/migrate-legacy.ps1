@@ -40,11 +40,10 @@ function Write-OkPort($text) { Write-Host "   $text" -ForegroundColor Green }
 
 Write-Step 'Detecting legacy ports'
 $legacyConf = Get-Content (Join-Path $LegacyDir 'conf\nginx.conf') -Raw
-$listenMatch = [regex]::Match($legacyConf, 'listen\s+[^:]+:(\d+)\s+ssl')
-$upstreamMatch = [regex]::Match($legacyConf, 'proxy_pass\s+https?://([^:/]+):(\d+)')
-$legacyListen = if ($listenMatch.Success) { [int]$listenMatch.Groups[1].Value } else { 15744 }
-$legacyUpstream = if ($upstreamMatch.Success) { [int]$upstreamMatch.Groups[2].Value } else { 15742 }
-Write-OkPort "listen=$legacyListen upstream=$legacyUpstream"
+$legacyPorts = Get-LegacyPorts -ConfText $legacyConf
+$legacyListen = $legacyPorts.ListenPort
+$legacyUpstream = $legacyPorts.UpstreamPort
+Write-OkPort "listen=$legacyListen upstream=$legacyUpstream ($($legacyPorts.UpstreamHost))"
 
 Write-Step "Installing this project into $InstallDir"
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

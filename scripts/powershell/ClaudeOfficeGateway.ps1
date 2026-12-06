@@ -672,6 +672,17 @@ function Test-GatewayService {
     [bool](Get-Service -Name $Name -ErrorAction SilentlyContinue)
 }
 
+function Get-NginxServiceArguments {
+    <#
+        Command line for the nginx service. Without this nginx falls back to
+        conf/nginx.conf and silently serves the stock/legacy configuration instead
+        of the generated logs/nginx.conf.
+    #>
+    param([string]$InstallDir = (Get-GatewayInstallDir))
+    $prefix = [System.IO.Path]::GetFullPath($InstallDir).Replace('\', '/').TrimEnd('/') + '/'
+    return "-p `"$prefix`" -c logs/nginx.conf"
+}
+
 function Set-GatewayService {
     <# Creates or updates the Windows service that runs nginx in the install directory. #>
     param(
@@ -689,7 +700,7 @@ function Set-GatewayService {
     }
     Invoke-Nssm set $Name Application (Resolve-Path $nginx).Path | Out-Null
     Invoke-Nssm set $Name AppDirectory $InstallDir | Out-Null
-    Invoke-Nssm set $Name AppParameters '-' | Out-Null
+    Invoke-Nssm set $Name AppParameters (Get-NginxServiceArguments -InstallDir $InstallDir) | Out-Null
     Invoke-Nssm set $Name AppNoConsole 1 | Out-Null
     Invoke-Nssm set $Name AppStopMethodSkip 7 | Out-Null
     Invoke-Nssm set $Name Start SERVICE_AUTO_START | Out-Null
@@ -703,11 +714,22 @@ function Set-GatewayService {
     return $Name
 }
 
+function Test-IsElevated {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 function Start-GatewayService {
     param([string]$Name = 'claude-office-gateway')
     $service = Get-Service -Name $Name -ErrorAction Stop
     if ($service.Status -ne 'Running') {
-        Start-Service -Name $Name
+        try {
+            Start-Service -Name $Name
+        } catch [System.Security.SecurityException] {
+            throw "Starting the service needs administrator rights. Run the gateway shortcut as administrator."
+        } catch {
+            throw
+        }
         $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
     }
 }
@@ -716,9 +738,26 @@ function Stop-GatewayService {
     param([string]$Name = 'claude-office-gateway')
     $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if ($service -and $service.Status -ne 'Stopped') {
-        Stop-Service -Name $Name -Force
+        try {
+            Stop-Service -Name $Name -Force
+        } catch {
+            # A service registered by an administrator cannot be stopped by a
+            # normal user process; callers offer an elevated retry instead.
+            throw (New-Object System.UnauthorizedAccessException ("Stopping service '$Name' needs administrator rights: " + $_.Exception.Message))
+        }
         $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
     }
+}
+
+function Restart-GatewayServiceElevated {
+    <# Asks for elevation once, then restarts (used by the tray and CLI). #>
+    param([string]$InstallDir = (Get-GatewayInstallDir), [switch]$Wait)
+    $helper = Join-Path $InstallDir 'scripts\powershellestart-service.ps1'
+    if (-not (Test-Path $helper)) { throw "Missing $helper" }
+    $process = Start-Process powershell.exe -Verb RunAs -PassThru -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-InstallDir', $InstallDir
+    )
+    if ($Wait) { $process.WaitForExit() }
 }
 
 function Restart-GatewayService {
@@ -773,8 +812,10 @@ function Get-GatewayServices {
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | ForEach-Object {
         $parameters = Join-Path $_.PSPath 'Parameters'
         if (Test-Path $parameters) {
-            $directory = (Get-ItemProperty $parameters -Name AppDirectory -ErrorAction SilentlyContinue).AppDirectory
-            $application = (Get-ItemProperty $parameters -Name Application -ErrorAction SilentlyContinue).Application
+            # Strict mode throws on a missing property, so test for existence first.
+            $props = Get-ItemProperty $parameters -ErrorAction SilentlyContinue
+            $directory = if ($null -ne $props -and $props.PSObject.Properties['AppDirectory']) { $props.AppDirectory } else { $null }
+            $application = if ($null -ne $props -and $props.PSObject.Properties['Application']) { $props.Application } else { $null }
             if ($directory -and $application -and $directory.TrimEnd('\') -eq $InstallDir.TrimEnd('\')) {
                 $name = $_.PSChildName
                 $service = Get-Service -Name $name -ErrorAction SilentlyContinue
@@ -820,4 +861,34 @@ function Backup-GatewayInstall {
         $copied += 'conf\claude-office.pem -> certs\server.pem'
     }
     return @{ BackupDir = $backup; Copied = $copied }
+}
+
+function Get-LegacyPorts {
+    <#
+        Reads listen/upstream ports out of a legacy nginx.conf. Commented-out
+        directives are ignored: the stock nginx.conf ships a commented
+        `fastcgi_pass 127.0.0.1:9000` block that must not be mistaken for the
+        upstream, and `[^:/]` style character classes match newlines, so the
+        active text is stripped of comments first and patterns stay single-line.
+    #>
+    param([Parameter(Mandatory = $true)][string]$ConfText)
+
+    $active = ($ConfText -split "\r?\n" |
+        Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+
+    $listen = 15744
+    $listenMatch = [regex]::Match($active, 'listen\s+[^\s:]+:(\d+)\s+ssl')
+    if ($listenMatch.Success) { $listen = [int]$listenMatch.Groups[1].Value }
+
+    $upstream = 15742
+    $upstreamMatch = [regex]::Match($active, 'proxy_pass\s+https?://([^\s:/]+):(\d+)')
+    if ($upstreamMatch.Success) { $upstream = [int]$upstreamMatch.Groups[2].Value }
+
+    $scheme = 'http'
+    if ($upstreamMatch.Success -and $upstreamMatch.Value -match 'https://') { $scheme = 'https' }
+
+    $hostName = '127.0.0.1'
+    if ($upstreamMatch.Success) { $hostName = $upstreamMatch.Groups[1].Value }
+
+    return [ordered]@{ ListenPort = $listen; UpstreamPort = $upstream; UpstreamHost = $hostName; UpstreamScheme = $scheme }
 }
