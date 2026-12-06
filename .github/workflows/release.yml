@@ -85,5 +85,6 @@ jobs:
         with:
           files: |
             artifacts/windows-x64/*.zip
+            artifacts/windows-x64/*.exe
             artifacts/macos/*.zip
           generate_release_notes: true
