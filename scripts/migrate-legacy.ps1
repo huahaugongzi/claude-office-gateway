@@ -29,6 +29,7 @@ if (-not (Test-Path (Join-Path $LegacyDir 'conf\nginx.conf'))) {
 }
 
 function Write-Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
+function Write-OkPort($text) { Write-Host "   $text" -ForegroundColor Green }
 
 Write-Step 'Detecting legacy ports'
 $legacyConf = Get-Content (Join-Path $LegacyDir 'conf\nginx.conf') -Raw
@@ -37,7 +38,6 @@ $upstreamMatch = [regex]::Match($legacyConf, 'proxy_pass\s+https?://([^:/]+):(\d
 $legacyListen = if ($listenMatch.Success) { [int]$listenMatch.Groups[1].Value } else { 15744 }
 $legacyUpstream = if ($upstreamMatch.Success) { [int]$upstreamMatch.Groups[2].Value } else { 15742 }
 Write-OkPort "listen=$legacyListen upstream=$legacyUpstream"
-function Write-OkPort($t) { Write-Host "   $t" -ForegroundColor Green }
 
 Write-Step "Installing this project into $InstallDir"
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

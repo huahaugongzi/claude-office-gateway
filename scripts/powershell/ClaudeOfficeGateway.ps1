@@ -789,7 +789,7 @@ function Backup-GatewayInstall {
     param(
         [Parameter(Mandatory = $true)][string]$LegacyDir,
         [Parameter(Mandatory = $true)][string]$InstallDir,
-        [string[]]$Items = @('conf', 'logs', 'html', 'temp', 'start-tray.cmd', 'huahua电脑 启动说明.txt', 'CLAUDE_OFFICE_GATEWAY_README.md')
+        [string[]]$Items = @('conf', 'logs', 'html', 'temp', 'start-tray.cmd', 'CLAUDE_OFFICE_GATEWAY_README.md')
     )
 
     if (-not (Test-Path $LegacyDir)) { return $null }
