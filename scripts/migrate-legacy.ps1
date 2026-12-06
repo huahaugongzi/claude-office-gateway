@@ -45,18 +45,53 @@ $legacyListen = $legacyPorts.ListenPort
 $legacyUpstream = $legacyPorts.UpstreamPort
 Write-OkPort "listen=$legacyListen upstream=$legacyUpstream ($($legacyPorts.UpstreamHost))"
 
+function Copy-WithRetry {
+    <# A service may hold nginx.exe for a moment after Stop-Service returns. #>
+    param([string]$Path, [string]$Destination, [switch]$Recurse, [int]$Attempts = 20)
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try { Copy-Item $Path $Destination -Force -Recurse:$Recurse -ErrorAction Stop; return }
+        catch {
+            if ($i -eq $Attempts) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+Write-Step 'Stopping services that hold nginx.exe'
+$currentServiceName = (Get-GatewayConfig -InstallDir $InstallDir).ServiceName
+$currentService = Get-Service -Name $currentServiceName -ErrorAction SilentlyContinue
+if ($currentService -and $currentService.Status -ne 'Stopped') {
+    Stop-Service -Name $currentServiceName -Force
+    $currentService.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+    Write-Host "   stopped '$currentServiceName' so its files can be replaced" -ForegroundColor Green
+}
+$legacyServices = @(Get-GatewayServices -InstallDir $LegacyDir)
+foreach ($service in $legacyServices) {
+    if ($KeepLegacyService) { Write-Host "   left $($service.Name) running" -ForegroundColor Yellow; continue }
+    if ($service.Status -ne 'Stopped') {
+        Stop-Service -Name $service.Name -Force -ErrorAction SilentlyContinue
+        try { (Get-Service -Name $service.Name).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+    }
+    & sc.exe delete $service.Name | Out-Null
+    Write-Host "   unregistered service '$($service.Name)' (files kept)" -ForegroundColor Green
+}
+# Stop only the old tray icon process (matched on its script name), never other PowerShell hosts.
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object { $_.CommandLine -like '*claude-office-tray.ps1*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 Write-Step "Installing this project into $InstallDir"
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 foreach ($item in @('scripts', 'README.md', 'LICENSE', 'config.sample.json', 'VERSION')) {
     $source = Join-Path $repo $item
-    if (Test-Path $source) { Copy-Item $source (Join-Path $InstallDir $item) -Recurse -Force }
+    if (Test-Path $source) { Copy-WithRetry -Path $source -Destination (Join-Path $InstallDir $item) -Recurse }
 }
 
 # Reuse the legacy nginx.exe and its stock conf/ instead of downloading a new one.
 $legacyNginx = Join-Path $LegacyDir 'nginx.exe'
 if (Test-Path $legacyNginx) {
-    Copy-Item $legacyNginx (Join-Path $InstallDir 'nginx.exe') -Force
-    Copy-Item (Join-Path $LegacyDir 'conf') (Join-Path $InstallDir 'conf') -Recurse -Force
+    Copy-WithRetry -Path $legacyNginx -Destination (Join-Path $InstallDir 'nginx.exe')
+    Copy-WithRetry -Path (Join-Path $LegacyDir 'conf') -Destination (Join-Path $InstallDir 'conf') -Recurse
     Get-ChildItem (Join-Path $InstallDir 'conf') -Filter '*.pem' | Remove-Item -Force
     Write-Host "   reused $legacyNginx" -ForegroundColor Green
 } elseif (-not (Test-Path (Join-Path $InstallDir 'nginx.exe'))) {
@@ -66,9 +101,15 @@ foreach ($dir in @('temp', 'logs', 'certs')) { New-Item -ItemType Directory -Pat
 
 Write-Step 'Importing configuration and certificate'
 $config = Get-GatewayConfig -InstallDir $InstallDir
-$config.ListenPort = $legacyListen
-$config.UpstreamPort = $legacyUpstream
-Save-GatewayConfig -InstallDir $InstallDir -Config $config | Out-Null
+if (Test-Path (Get-GatewayConfigPath -InstallDir $InstallDir)) {
+    # Re-running the migration must not undo ports the user set afterwards.
+    Write-Host "   kept existing config (listen $($config.ListenPort), upstream $($config.UpstreamPort))" -ForegroundColor Green
+} else {
+    $config.ListenPort = $legacyListen
+    $config.UpstreamPort = $legacyUpstream
+    Save-GatewayConfig -InstallDir $InstallDir -Config $config | Out-Null
+    Write-Host "   seeded from the legacy config (listen $legacyListen, upstream $legacyUpstream)" -ForegroundColor Green
+}
 
 $legacyCert = Join-Path $LegacyDir 'conf\claude-office.pem'
 $legacyKey = Join-Path $LegacyDir 'conf\claude-office-key.pem'
@@ -80,19 +121,6 @@ if ((Test-Path $legacyCert) -and (Test-Path $legacyKey)) {
     $material = Resolve-TlsMaterial -InstallDir $InstallDir -Config $config
     Write-Host "   created a $($material.Source) certificate" -ForegroundColor Green
 }
-
-Write-Step 'Stopping the legacy service'
-$legacyServices = @(Get-GatewayServices -InstallDir $LegacyDir)
-foreach ($service in $legacyServices) {
-    if ($KeepLegacyService) { Write-Host "   left $($service.Name) running" -ForegroundColor Yellow; continue }
-    if ($service.Status -ne 'Stopped') { Stop-Service -Name $service.Name -Force -ErrorAction SilentlyContinue }
-    & sc.exe delete $service.Name | Out-Null
-    Write-Host "   unregistered service '$($service.Name)' (files kept)" -ForegroundColor Green
-}
-# Stop only the old tray icon process (matched on its script name), never other PowerShell hosts.
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-    Where-Object { $_.CommandLine -like '*claude-office-tray.ps1*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 Write-Step 'Rendering configuration'
 $config = Get-GatewayConfig -InstallDir $InstallDir

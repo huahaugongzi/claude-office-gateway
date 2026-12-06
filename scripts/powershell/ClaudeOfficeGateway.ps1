@@ -238,6 +238,12 @@ http {
 
     # Private Network Access: only answer for the allowed origin; localhost
     # pages (file://, app://) legitimately send no Origin at all.
+    # The Office add-in sends x-api-key; most proxies expect a bearer token.
+    map $http_authorization $forward_authorization_map {
+        default $http_authorization;
+        ""      "Bearer $http_x_api_key";
+    }
+
     map $http_origin $cors_allow_origin {
         default                 "";
         "__CORS_ORIGIN__"       "__CORS_ORIGIN__";
@@ -263,13 +269,31 @@ __CERT_INCLUDE__
             return 200 "claude-office-gateway ok\n";
         }
 
-        # cc-switch answers POST /v1/messages but 404s GET /v1/models, which
-        # leaves the Word/PPT model picker empty. Answer it locally.
+        # Prefer the upstream's model list: the ids the Office picker offers must
+        # be ids the upstream accepts. cc-switch 404s this endpoint, so fall back
+        # to the static list when the upstream does not implement it.
         location = /v1/models {
             if ($request_method = OPTIONS) {
                 return 204;
             }
 
+            proxy_http_version 1.1;
+            proxy_hide_header Access-Control-Allow-Origin;
+            proxy_hide_header Access-Control-Allow-Methods;
+            proxy_hide_header Access-Control-Allow-Headers;
+            proxy_hide_header Access-Control-Allow-Private-Network;
+            proxy_hide_header Access-Control-Max-Age;
+            proxy_hide_header Vary;
+            proxy_set_header Host __UPSTREAM_HOST_HEADER__;
+            proxy_set_header Authorization $forward_authorization_map;
+            proxy_set_header X-API-Key $http_x_api_key;
+            proxy_set_header Accept-Encoding "";
+            proxy_pass __UPSTREAM_URL__;
+            proxy_intercept_errors on;
+            error_page 404 405 = @static_models;
+        }
+
+        location @static_models {
             default_type application/json;
             return 200 '__MODELS_JSON__';
         }
@@ -277,11 +301,6 @@ __CERT_INCLUDE__
         location / {
             if ($request_method = OPTIONS) {
                 return 204;
-            }
-
-            set $forward_authorization $http_authorization;
-            if ($http_authorization = "") {
-                set $forward_authorization "Bearer $http_x_api_key";
             }
 
             proxy_http_version 1.1;
@@ -296,11 +315,12 @@ __CERT_INCLUDE__
             proxy_hide_header Access-Control-Max-Age;
             proxy_hide_header Vary;
 
+            # Do not add X-Forwarded-For / X-Forwarded-Proto: local proxies such
+            # as magpie treat requests carrying forwarding headers as coming from
+            # another machine and answer 403. The upstream is on loopback anyway.
             proxy_set_header Host __UPSTREAM_HOST_HEADER__;
-            proxy_set_header Authorization $forward_authorization;
+            proxy_set_header Authorization $forward_authorization_map;
             proxy_set_header X-API-Key $http_x_api_key;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto https;
             proxy_set_header Accept-Encoding "";
             proxy_pass __UPSTREAM_URL__;
         }
@@ -752,7 +772,8 @@ function Stop-GatewayService {
 function Restart-GatewayServiceElevated {
     <# Asks for elevation once, then restarts (used by the tray and CLI). #>
     param([string]$InstallDir = (Get-GatewayInstallDir), [switch]$Wait)
-    $helper = Join-Path $InstallDir 'scripts\powershellestart-service.ps1'
+    $helper = Join-Path $InstallDir 'scripts\powershell
+estart-service.ps1'
     if (-not (Test-Path $helper)) { throw "Missing $helper" }
     $process = Start-Process powershell.exe -Verb RunAs -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-InstallDir', $InstallDir

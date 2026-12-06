@@ -92,6 +92,7 @@ Copy-Item $testCerts.KeyPath (Join-Path $install 'conf\server-key.pem') -Force
 # Fake upstream that answers like cc-switch: records what it received.
 $upstreamPort = Get-FreePort
 $bodyFile = Join-Path $install 'upstream-hit.json'
+$modeFile = Join-Path $install 'upstream-mode.txt'
 $fakeUpstream = Join-Path $install 'upstream.ps1'
 @"
 `$listener = New-Object System.Net.HttpListener
@@ -100,9 +101,24 @@ $fakeUpstream = Join-Path $install 'upstream.ps1'
 while (`$true) {
     `$context = `$listener.GetContext()
     `$request = `$context.Request
-    `$record = @{ path = `$request.Url.AbsolutePath; method = `$request.HttpMethod; host = `$request.Headers['Host']; authorization = `$request.Headers['Authorization'] }
+    `$record = @{ path = `$request.Url.AbsolutePath; method = `$request.HttpMethod; host = `$request.Headers['Host']; authorization = `$request.Headers['Authorization']; xff = `$request.Headers['X-Forwarded-For']; xfp = `$request.Headers['X-Forwarded-Proto'] }
     [System.IO.File]::WriteAllText('$bodyFile', (`$record | ConvertTo-Json -Compress))
     if (`$request.HttpMethod -eq 'OPTIONS') { `$context.Response.StatusCode = 204; `$context.Response.Close(); continue }
+    `$mode = ''
+    if (Test-Path '$modeFile') { `$mode = (Get-Content '$modeFile' -Raw).Trim() }
+    if (`$request.Url.AbsolutePath -eq '/v1/models') {
+        if (`$mode -eq 'list') {
+            `$body = '{"data":[{"type":"model","id":"auto/claude-opus-4-8","display_name":"Claude Opus 4.8"}],"has_more":false}'
+            `$bytes = [System.Text.Encoding]::UTF8.GetBytes(`$body)
+            `$context.Response.StatusCode = 200
+            `$context.Response.ContentType = 'application/json'
+            `$context.Response.OutputStream.Write(`$bytes, 0, `$bytes.Length)
+            `$context.Response.Close(); continue
+        }
+        # cc-switch behaviour: models endpoint not implemented
+        `$context.Response.StatusCode = 404
+        `$context.Response.Close(); continue
+    }
     `$bytes = [System.Text.Encoding]::UTF8.GetBytes('{"type":"message","content":[{"type":"text","text":"pong"}]}')
     `$context.Response.StatusCode = 200
     `$context.Response.ContentType = 'application/json'
@@ -140,10 +156,19 @@ try {
     Write-Host 'Health + models'
     $health = Request '/healthz'
     Assert-Equal 200 $health.Status 'GET /healthz returns 200'
+    # cc-switch style: upstream 404s /v1/models -> static list from config
     $models = Request '/v1/models'
-    Assert-Equal 200 $models.Status 'GET /v1/models returns 200'
-    Assert-True ($models.Body -match 'claude-opus-4-7') '/v1/models lists the configured models'
-    Assert-True ($models.Body -match 'claude-sonnet-4-6') '/v1/models lists every model'
+    Assert-Equal 200 $models.Status 'GET /v1/models returns 200 when the upstream 404s'
+    Assert-True ($models.Body -match 'claude-opus-4-7') 'static fallback lists the configured models'
+    Assert-True ($models.Body -match 'claude-sonnet-4-6') 'static fallback lists every model'
+
+    # magpie style: upstream serves its own list -> ids must be passed through
+    Set-Content -Path $modeFile -Value 'list' -Encoding ASCII
+    $upstreamModels = Request '/v1/models'
+    Assert-Equal 200 $upstreamModels.Status 'GET /v1/models returns 200 from the upstream'
+    Assert-True ($upstreamModels.Body -match 'auto/claude-opus-4-8') 'upstream model ids are passed through'
+    Assert-Equal $false ($upstreamModels.Body -match 'claude-sonnet-4-6') 'static list is not merged in'
+    Remove-Item $modeFile -Force
 
     Write-Host 'CORS for the Anthropic SDK'
     $preflight = Request '/v1/messages' -method 'OPTIONS' -headers @{ 'Access-Control-Request-Method' = 'POST'; 'Access-Control-Request-Headers' = 'content-type,x-api-key,anthropic-version,x-stainless-lang,x-stainless-runtime' }
@@ -164,6 +189,8 @@ try {
     Assert-Equal '/v1/messages' $hit.path 'upstream received /v1/messages'
     Assert-Equal 'Bearer ccs-test-token' $hit.authorization 'x-api-key became Authorization: Bearer'
     Assert-Equal "127.0.0.1:$upstreamPort" $hit.host 'Host header rewritten to upstream'
+    Assert-True ([string]::IsNullOrEmpty($hit.xff)) 'no X-Forwarded-For sent upstream (magpie answers 403 otherwise)'
+    Assert-True ([string]::IsNullOrEmpty($hit.xfp)) 'no X-Forwarded-Proto sent upstream'
 
     Write-Host 'Changing the port through the config (the set-port path)'
     $oldPort = $script:port
