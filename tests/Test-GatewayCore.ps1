@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Tests for the gateway core logic (config, nginx config rendering, TLS material).
     Deliberately uses only features available on Windows PowerShell 5.1, because the
