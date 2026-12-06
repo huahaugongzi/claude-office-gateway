@@ -37,13 +37,13 @@ if (-not $NginxZip) {
 $unpack = Join-Path $env:TEMP ("nginx-unpack-" + [guid]::NewGuid().ToString('N'))
 Expand-Archive -Path $NginxZip -DestinationPath $unpack -Force
 $nginxRoot = Get-ChildItem $unpack -Directory | Select-Object -First 1
-foreach ($entry in @('nginx.exe', 'conf', 'html', 'docs\LICENSE')) {
+foreach ($entry in @('nginx.exe', 'conf', 'html')) {
     $source = Join-Path $nginxRoot.FullName $entry
     if (Test-Path $source) { Copy-Item $source $stage -Recurse -Force }
 }
+$nginxLicense = Join-Path $nginxRoot.FullName 'docs\LICENSE'
+if (Test-Path $nginxLicense) { Copy-Item $nginxLicense (Join-Path $stage 'nginx-LICENSE') -Force }
 Remove-Item $unpack -Recurse -Force
-Copy-Item (Join-Path $stage 'docs\LICENSE') (Join-Path $stage 'nginx-LICENSE') -Force
-Remove-Item (Join-Path $stage 'docs') -Recurse -Force -ErrorAction SilentlyContinue
 
 # Ship, but do not commit, the user-facing launcher names.
 Copy-Item (Join-Path $stage 'scripts\claude-office-gateway.cmd') (Join-Path $stage 'claude-office-gateway.cmd') -Force
