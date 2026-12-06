@@ -17,6 +17,7 @@
 param(
     [string]$LegacyDir = 'D:\Program Files (x86)\claude-office',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\ClaudeOfficeGateway'),
+    [string]$LogPath = '',
     [switch]$KeepLegacyService
 )
 
@@ -24,6 +25,12 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'powershell\ClaudeOfficeGateway.ps1')
 
+if (-not $LogPath) { $LogPath = Join-Path $repo 'dist\migrate.log' }
+New-Item -ItemType Directory -Path (Split-Path $LogPath -Parent) -Force | Out-Null
+$transcript = $false
+try { Start-Transcript -Path $LogPath -Force | Out-Null; $transcript = $true } catch { Write-Host "   (could not write $LogPath)" -ForegroundColor Yellow }
+
+try {
 if (-not (Test-Path (Join-Path $LegacyDir 'conf\nginx.conf'))) {
     throw "No legacy nginx.conf found under $LegacyDir"
 }
@@ -135,3 +142,9 @@ Write-Host ''
 Write-Host 'Migrated. Change the port any time with:' -ForegroundColor Yellow
 Write-Host "  `"$InstallDir\scripts\claude-office-gateway.cmd`" set-port <port>" -ForegroundColor Yellow
 Write-Host "  or right-click the tray icon -> Change listening port..." -ForegroundColor Yellow
+
+Write-Host ''
+Write-Host "Log: $LogPath" -ForegroundColor DarkGray
+} finally {
+    if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
+}
