@@ -215,6 +215,22 @@ $same = Invoke-Cli @('set-upstream', '15742')
 Assert-True ((Get-GatewayConfig -InstallDir $install).UpstreamPort -eq 15742) 'CLI set-upstream works'
 Remove-Item Env:\COG_INSTALL_DIR
 
+Write-Host 'Install dir resolution: module sits in <root>\scripts\powershell'
+$root = New-TestInstall
+$moduleDir = Join-Path $root 'scripts\powershell'
+New-Item -ItemType Directory -Path $moduleDir -Force | Out-Null
+Copy-Item (Join-Path $PSScriptRoot '..\scripts\powershell\ClaudeOfficeGateway.ps1') $moduleDir -Force
+$probe = Join-Path $root 'probe.ps1'
+@"
+. '$moduleDir\ClaudeOfficeGateway.ps1'
+Write-Output (Get-GatewayInstallDir)
+"@ | Set-Content $probe -Encoding ASCII
+$previous = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$resolved = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1 | Out-String).Trim()
+$ErrorActionPreference = $previous
+Assert-Equal $root $resolved 'install dir is the parent of scripts/, not scripts/ itself'
+
 Write-Host 'Windows: helper scripts agree on paths'
 $installerSource = Get-Content (Join-Path $PSScriptRoot '..\scripts\setup-windows.ps1') -Raw
 $controlSource = Get-Content (Join-Path $PSScriptRoot '..\scripts\powershell\ClaudeOfficeGateway.ps1') -Raw

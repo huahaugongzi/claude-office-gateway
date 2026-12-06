@@ -32,8 +32,12 @@ $script:DefaultConfig = [ordered]@{
 $script:DefaultStainlessHeaders = 'Authorization, Content-Type, Accept, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, x-api-key, x-requested-with, x-stainless-arch, x-stainless-helper-method, x-stainless-lang, x-stainless-os, x-stainless-package-version, x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout'
 
 function Get-GatewayInstallDir {
+    <#
+        The install root. The module lives in <root>\scripts\powershell\, so the root
+        is two levels up. COG_INSTALL_DIR overrides (used by tests and the macOS CLI).
+    #>
     if ($env:COG_INSTALL_DIR) { return $env:COG_INSTALL_DIR }
-    return Split-Path -Parent $PSScriptRoot
+    return Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 }
 
 function Get-GatewayConfigPath { param([string]$InstallDir = (Get-GatewayInstallDir)); Join-Path $InstallDir 'config.json' }
