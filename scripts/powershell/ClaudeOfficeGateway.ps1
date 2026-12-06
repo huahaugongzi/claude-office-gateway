@@ -803,8 +803,7 @@ function Stop-GatewayService {
 function Restart-GatewayServiceElevated {
     <# Asks for elevation once, then restarts (used by the tray and CLI). #>
     param([string]$InstallDir = (Get-GatewayInstallDir), [switch]$Wait)
-    $helper = Join-Path $InstallDir 'scripts\powershell
-estart-service.ps1'
+    $helper = Join-Path (Join-Path $InstallDir 'scripts\powershell') 'restart-service.ps1'
     if (-not (Test-Path $helper)) { throw "Missing $helper" }
     $process = Start-Process powershell.exe -Verb RunAs -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-InstallDir', $InstallDir
